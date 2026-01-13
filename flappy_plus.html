@@ -1,0 +1,567 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1" />
+  <title>Flappy Bird+ (Difficulty + SFX + Ranking)</title>
+  <style>
+    :root { --bg1:#87CEEB; --bg2:#bfe9ff; --panel: rgba(0,0,0,.45); }
+    * { box-sizing: border-box; }
+    body{
+      margin:0; height:100vh; display:grid; place-items:center;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, "Noto Sans KR", sans-serif;
+      background:#0e0f12;
+      user-select:none;
+    }
+    .wrap{ display:flex; flex-direction:column; align-items:center; gap:10px; }
+    canvas{
+      width:min(92vw, 440px);
+      height:auto;
+      border-radius:16px;
+      background:linear-gradient(var(--bg1), var(--bg2));
+      box-shadow: 0 12px 34px rgba(0,0,0,.45);
+      touch-action: manipulation;
+    }
+    .bar{
+      display:flex; flex-wrap:wrap; gap:8px; justify-content:center; align-items:center;
+      color:#ddd; font-size:13px;
+      opacity:.95;
+    }
+    .btn{
+      cursor:pointer; padding:.35rem .55rem; border-radius:10px;
+      border:1px solid rgba(255,255,255,.18);
+      background: rgba(255,255,255,.08);
+      color:#eee;
+      font-weight:600;
+    }
+    .btn:active{ transform: translateY(1px); }
+    .kbd{
+      padding:.1rem .35rem; border:1px solid #444; border-bottom-width:2px; border-radius:6px;
+      background: rgba(0,0,0,.25);
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <canvas id="game" width="440" height="620" aria-label="Flappy Bird game"></canvas>
+    <div class="bar">
+      <span>조작: <span class="kbd">Space</span> / 클릭 / 터치 = 점프 · <span class="kbd">R</span> = 재시작</span>
+      <button id="muteBtn" class="btn" type="button" title="Mute/Unmute">🔊 사운드</button>
+      <button id="rankBtn" class="btn" type="button" title="Show Rankings">🏆 랭킹</button>
+      <button id="resetRankBtn" class="btn" type="button" title="Reset Rankings">🧹 랭킹초기화</button>
+    </div>
+  </div>
+
+<script>
+(() => {
+  const canvas = document.getElementById("game");
+  const ctx = canvas.getContext("2d");
+  const muteBtn = document.getElementById("muteBtn");
+  const rankBtn = document.getElementById("rankBtn");
+  const resetRankBtn = document.getElementById("resetRankBtn");
+
+  const W = canvas.width, H = canvas.height;
+
+  // --- Base tuning ---
+  const GRAVITY = 0.45;
+  const JUMP_VY  = -8.2;
+
+  // Difficulty scaling (score-based)
+  const SPEED_BASE = 2.6;
+  const SPEED_MAX  = 4.6;
+  const GAP_BASE   = 165;
+  const GAP_MIN    = 120;
+
+  const PIPE_WIDTH = 64;
+  const PIPE_SPAWN_MS_BASE = 1350;
+  const PIPE_SPAWN_MS_MIN  = 1000;
+
+  const GROUND_H = 92;
+
+  // --- Audio (WebAudio, no external files) ---
+  let audioCtx = null;
+  let muted = (localStorage.getItem("flappy_muted") === "1");
+
+  function ensureAudio() {
+    if (!audioCtx) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      audioCtx = new AC();
+    }
+    if (audioCtx.state === "suspended") audioCtx.resume();
+  }
+
+  function beep({freq=440, type="sine", dur=0.08, gain=0.10, detune=0} = {}) {
+    if (muted) return;
+    ensureAudio();
+    const t0 = audioCtx.currentTime;
+
+    const o = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    o.type = type;
+    o.frequency.value = freq;
+    o.detune.value = detune;
+
+    g.gain.setValueAtTime(0.0001, t0);
+    g.gain.exponentialRampToValueAtTime(gain, t0 + 0.01);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+
+    o.connect(g);
+    g.connect(audioCtx.destination);
+    o.start(t0);
+    o.stop(t0 + dur + 0.02);
+  }
+
+  function sfxFlap()  { beep({freq: 640, type:"triangle", dur:0.07, gain:0.08}); }
+  function sfxPoint() { beep({freq: 880, type:"sine",     dur:0.08, gain:0.10}); }
+  function sfxHit()   {
+    if (muted) return;
+    ensureAudio();
+    const t0 = audioCtx.currentTime;
+    const o = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    o.type = "square";
+    o.frequency.setValueAtTime(320, t0);
+    o.frequency.exponentialRampToValueAtTime(90, t0 + 0.14);
+
+    g.gain.setValueAtTime(0.0001, t0);
+    g.gain.exponentialRampToValueAtTime(0.12, t0 + 0.01);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.18);
+
+    o.connect(g);
+    g.connect(audioCtx.destination);
+    o.start(t0);
+    o.stop(t0 + 0.22);
+  }
+
+  function updateMuteUI() {
+    muteBtn.textContent = muted ? "🔇 무음" : "🔊 사운드";
+  }
+  updateMuteUI();
+
+  muteBtn.addEventListener("click", () => {
+    muted = !muted;
+    localStorage.setItem("flappy_muted", muted ? "1" : "0");
+    updateMuteUI();
+    if (!muted) { ensureAudio(); beep({freq:520, type:"sine", dur:0.05, gain:0.06}); }
+  });
+
+  // --- Ranking (localStorage Top 10) ---
+  const RANK_KEY = "flappy_rank_top10_v1";
+  function loadRank() {
+    try {
+      const raw = localStorage.getItem(RANK_KEY);
+      const arr = raw ? JSON.parse(raw) : [];
+      if (!Array.isArray(arr)) return [];
+      return arr
+        .filter(x => x && typeof x.name === "string" && typeof x.score === "number")
+        .slice(0, 50);
+    } catch { return []; }
+  }
+  function saveRank(arr) { localStorage.setItem(RANK_KEY, JSON.stringify(arr.slice(0, 10))); }
+  function addRank(name, score) {
+    const arr = loadRank();
+    arr.push({ name: (name || "PLAYER").slice(0, 12), score: Number(score) || 0, ts: Date.now() });
+    arr.sort((a,b) => b.score - a.score || a.ts - b.ts);
+    saveRank(arr);
+  }
+  function bestScore() {
+    const arr = loadRank();
+    return arr.length ? arr[0].score : 0;
+  }
+
+  function showRankOverlay() { overlayMode = "rank"; }
+  rankBtn.addEventListener("click", () => showRankOverlay());
+  resetRankBtn.addEventListener("click", () => {
+    if (confirm("랭킹을 초기화할까요?")) {
+      localStorage.removeItem(RANK_KEY);
+      showRankOverlay();
+    }
+  });
+
+  // --- Game state ---
+  let bird, pipes, score, started, gameOver, lastTime, spawnTimer, shake;
+  let overlayMode = null; // null | "rank"
+
+  function reset() {
+    bird = { x: 130, y: H*0.45, vy: 0, r: 14, rot: 0 };
+    pipes = [];
+    score = 0;
+    started = false;
+    gameOver = false;
+    spawnTimer = 0;
+    shake = 0;
+    overlayMode = null;
+    lastTime = performance.now();
+  }
+
+  function rand(min, max) { return Math.random()*(max-min)+min; }
+
+  function difficulty() {
+    const k = Math.min(1, score / 35);
+    const speed = SPEED_BASE + (SPEED_MAX - SPEED_BASE)*k;
+    const gap   = GAP_BASE   - (GAP_BASE - GAP_MIN)*k;
+    const spawn = PIPE_SPAWN_MS_BASE - (PIPE_SPAWN_MS_BASE - PIPE_SPAWN_MS_MIN)*k;
+    return { speed, gap, spawn };
+  }
+
+  function spawnPipe() {
+    const { gap } = difficulty();
+    const topMin = 50;
+    const topMax = (H - GROUND_H) - gap - 70;
+    const topH = rand(topMin, Math.max(topMin+10, topMax));
+    pipes.push({ x: W + 10, topH, passed:false });
+  }
+
+  function flap() {
+    if (!muted) ensureAudio();
+    if (overlayMode) { overlayMode = null; return; }
+    if (gameOver) { reset(); return; }
+    if (!started) started = true;
+    bird.vy = JUMP_VY;
+    sfxFlap();
+  }
+
+  function restart() { reset(); }
+
+  window.addEventListener("keydown", (e) => {
+    if (e.code === "Space") { e.preventDefault(); flap(); }
+    if (e.key.toLowerCase() === "r") restart();
+    if (e.key.toLowerCase() === "m") {
+      muted = !muted;
+      localStorage.setItem("flappy_muted", muted ? "1" : "0");
+      updateMuteUI();
+    }
+    if (e.key.toLowerCase() === "k") showRankOverlay();
+  });
+
+  canvas.addEventListener("mousedown", () => flap());
+  canvas.addEventListener("touchstart", (e) => { e.preventDefault(); flap(); }, { passive:false });
+
+  function circleRectCollide(cx, cy, cr, rx, ry, rw, rh) {
+    const nx = Math.max(rx, Math.min(cx, rx+rw));
+    const ny = Math.max(ry, Math.min(cy, ry+rh));
+    const dx = cx-nx, dy = cy-ny;
+    return dx*dx + dy*dy <= cr*cr;
+  }
+
+  function roundRect(x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x+r, y);
+    ctx.arcTo(x+w, y, x+w, y+h, r);
+    ctx.arcTo(x+w, y+h, x, y+h, r);
+    ctx.arcTo(x, y+h, x, y, r);
+    ctx.arcTo(x, y, x+w, y, r);
+    ctx.closePath();
+  }
+
+  let t = 0;
+  function cloud(x, y, r) {
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI*2);
+    ctx.arc(x+r*0.9, y+r*0.15, r*0.85, 0, Math.PI*2);
+    ctx.arc(x+r*1.7, y, r*0.95, 0, Math.PI*2);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  function drawBackground() {
+    ctx.save();
+    ctx.globalAlpha = 0.35;
+    ctx.fillStyle = "#fff";
+    for (let i=0; i<6; i++) {
+      const x = (i*95 + (t*0.03)%95) - 60;
+      const y = 72 + (i%3)*24;
+      cloud(x, y, 28 + (i%2)*10);
+    }
+    ctx.restore();
+
+    ctx.fillStyle = "rgba(0,160,0,0.18)";
+    ctx.beginPath();
+    ctx.moveTo(0, H-GROUND_H);
+    for (let x=0; x<=W; x+=40) {
+      const y = H-GROUND_H - 55 - 18*Math.sin((x+t*0.02)/90);
+      ctx.lineTo(x, y);
+    }
+    ctx.lineTo(W, H-GROUND_H);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  function drawGround() {
+    ctx.fillStyle = "#d7b98c";
+    ctx.fillRect(0, H-GROUND_H, W, GROUND_H);
+
+    ctx.fillStyle = "#caa778";
+    const stripeW = 30;
+    const { speed } = difficulty();
+    const offset = (t*speed) % (stripeW*2);
+    for (let x=-offset; x < W; x += stripeW*2) {
+      ctx.fillRect(x, H-GROUND_H, stripeW, 16);
+    }
+  }
+
+  function drawPipeRect(x, y, w, h, isTop) {
+    const g = ctx.createLinearGradient(x, 0, x+w, 0);
+    g.addColorStop(0, "#2ecc71");
+    g.addColorStop(1, "#27ae60");
+    ctx.fillStyle = g;
+    ctx.fillRect(x, y, w, h);
+
+    ctx.fillStyle = "rgba(0,0,0,0.15)";
+    const lipH = 14;
+    if (isTop) ctx.fillRect(x-4, y+h-lipH, w+8, lipH);
+    else       ctx.fillRect(x-4, y, w+8, lipH);
+
+    ctx.strokeStyle = "rgba(0,0,0,0.25)";
+    ctx.lineWidth = 2;
+    ctx.strokeRect(x, y, w, h);
+  }
+
+  function drawPipes() {
+    for (const p of pipes) {
+      const x = p.x;
+      const { gap } = difficulty();
+      const topH = p.topH;
+      const bottomY = topH + gap;
+      const bottomH = (H - GROUND_H) - bottomY;
+
+      drawPipeRect(x, 0, PIPE_WIDTH, topH, true);
+      drawPipeRect(x, bottomY, PIPE_WIDTH, bottomH, false);
+    }
+  }
+
+  function drawBird() {
+    ctx.save();
+    ctx.translate(bird.x, bird.y);
+    ctx.rotate(bird.rot);
+
+    ctx.fillStyle = "#f1c40f";
+    ctx.beginPath();
+    ctx.arc(0,0,bird.r,0,Math.PI*2);
+    ctx.fill();
+
+    ctx.fillStyle = "rgba(255,255,255,0.6)";
+    ctx.beginPath();
+    ctx.ellipse(-3, 3, 8, 5, 0.3, 0, Math.PI*2);
+    ctx.fill();
+
+    ctx.fillStyle = "#e67e22";
+    ctx.beginPath();
+    ctx.moveTo(bird.r-2, -2);
+    ctx.lineTo(bird.r+10, 1);
+    ctx.lineTo(bird.r-2, 4);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.fillStyle = "#fff";
+    ctx.beginPath();
+    ctx.arc(5,-5,4.2,0,Math.PI*2);
+    ctx.fill();
+    ctx.fillStyle = "#111";
+    ctx.beginPath();
+    ctx.arc(6.3,-5,2,0,Math.PI*2);
+    ctx.fill();
+
+    ctx.restore();
+  }
+
+  function drawScore() {
+    ctx.save();
+    ctx.fillStyle = "rgba(0,0,0,0.35)";
+    ctx.font = "bold 46px system-ui, sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText(String(score), W/2, 92);
+    ctx.fillStyle = "#fff";
+    ctx.fillText(String(score), W/2, 90);
+
+    const { speed, gap } = difficulty();
+    ctx.font = "600 13px system-ui, sans-serif";
+    ctx.textAlign = "left";
+    ctx.fillStyle = "rgba(0,0,0,0.35)";
+    ctx.fillText(`Speed ${speed.toFixed(1)} | Gap ${Math.round(gap)}`, 16, 24);
+    ctx.fillStyle = "rgba(255,255,255,0.92)";
+    ctx.fillText(`Speed ${speed.toFixed(1)} | Gap ${Math.round(gap)}`, 16, 22);
+
+    ctx.restore();
+  }
+
+  function banner(title, subtitle) {
+    ctx.save();
+    ctx.globalAlpha = 0.95;
+    ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue("--panel");
+    roundRect(44, 196, W-88, 190, 16);
+    ctx.fill();
+
+    ctx.fillStyle = "#fff";
+    ctx.textAlign = "center";
+    ctx.font = "800 32px system-ui, sans-serif";
+    ctx.fillText(title, W/2, 252);
+
+    ctx.font = "500 15px system-ui, sans-serif";
+    String(subtitle).split("\n").forEach((ln, i) => {
+      ctx.fillText(ln, W/2, 286 + i*22);
+    });
+    ctx.restore();
+  }
+
+  function drawRankOverlay() {
+    const arr = loadRank().sort((a,b) => b.score - a.score || a.ts - b.ts).slice(0, 10);
+    ctx.save();
+    ctx.globalAlpha = 0.96;
+    ctx.fillStyle = "rgba(0,0,0,0.55)";
+    roundRect(38, 128, W-76, 360, 18);
+    ctx.fill();
+
+    ctx.fillStyle = "#fff";
+    ctx.textAlign = "center";
+    ctx.font = "800 28px system-ui, sans-serif";
+    ctx.fillText("🏆 랭킹 TOP 10", W/2, 174);
+
+    ctx.font = "600 16px system-ui, sans-serif";
+    ctx.textAlign = "left";
+    const startY = 210;
+    const rowH = 26;
+    for (let i=0; i<10; i++) {
+      const y = startY + i*rowH;
+      const it = arr[i];
+      const left = 70;
+      if (!it) {
+        ctx.fillStyle = "rgba(255,255,255,0.35)";
+        ctx.fillText(`${i+1}. —`, left, y);
+        continue;
+      }
+      ctx.fillStyle = "rgba(255,255,255,0.92)";
+      ctx.fillText(`${i+1}. ${it.name}`, left, y);
+      ctx.textAlign = "right";
+      ctx.fillText(String(it.score), W-70, y);
+      ctx.textAlign = "left";
+    }
+
+    ctx.textAlign = "center";
+    ctx.fillStyle = "rgba(255,255,255,0.85)";
+    ctx.font = "500 14px system-ui, sans-serif";
+    ctx.fillText("클릭/스페이스로 닫기 · K로 열기", W/2, 468);
+
+    ctx.restore();
+  }
+
+  function update(dt) {
+    t += dt;
+
+    if (started && !gameOver) {
+      const { speed, gap, spawn } = difficulty();
+
+      bird.vy += GRAVITY;
+      bird.y  += bird.vy;
+      bird.rot = Math.max(-0.45, Math.min(1.1, bird.vy * 0.06));
+
+      if (bird.y - bird.r < 0) { bird.y = bird.r; bird.vy = 0; }
+
+      if (bird.y + bird.r > H - GROUND_H) {
+        bird.y = H - GROUND_H - bird.r;
+        endGame();
+      }
+
+      spawnTimer += dt;
+      if (spawnTimer >= spawn) { spawnTimer = 0; spawnPipe(); }
+
+      for (const p of pipes) {
+        p.x -= speed;
+
+        const topRect = { x:p.x, y:0, w:PIPE_WIDTH, h:p.topH };
+        const botY = p.topH + gap;
+        const botRect = { x:p.x, y:botY, w:PIPE_WIDTH, h:(H-GROUND_H)-botY };
+
+        if (
+          circleRectCollide(bird.x, bird.y, bird.r, topRect.x, topRect.y, topRect.w, topRect.h) ||
+          circleRectCollide(bird.x, bird.y, bird.r, botRect.x, botRect.y, botRect.w, botRect.h)
+        ) {
+          endGame();
+        }
+
+        if (!p.passed && p.x + PIPE_WIDTH < bird.x) {
+          p.passed = true;
+          score += 1;
+          sfxPoint();
+        }
+      }
+
+      pipes = pipes.filter(p => p.x + PIPE_WIDTH > -40);
+
+    } else {
+      bird.y += Math.sin(t*0.006) * 0.16;
+    }
+
+    if (shake > 0) shake = Math.max(0, shake - dt*0.05);
+  }
+
+  function endGame() {
+    if (gameOver) return;
+    gameOver = true;
+    shake = 10;
+    sfxHit();
+
+    const currentTop = loadRank().sort((a,b) => b.score-a.score).slice(0,10);
+    const qualifies = (currentTop.length < 10) || (score > currentTop[currentTop.length-1].score);
+
+    setTimeout(() => {
+      if (qualifies && score > 0) {
+        const name = prompt("랭킹 등록! 이름(최대 12자)을 입력하세요:", localStorage.getItem("flappy_name") || "PLAYER");
+        const n = (name || "PLAYER").trim().slice(0, 12) || "PLAYER";
+        localStorage.setItem("flappy_name", n);
+        addRank(n, score);
+      }
+    }, 60);
+  }
+
+  function draw() {
+    ctx.clearRect(0,0,W,H);
+
+    ctx.save();
+    if (shake > 0) {
+      const s = shake;
+      ctx.translate((Math.random()-0.5)*s, (Math.random()-0.5)*s);
+    }
+
+    drawBackground();
+    drawPipes();
+    drawGround();
+    drawBird();
+    ctx.restore();
+
+    drawScore();
+
+    if (!started && !gameOver) {
+      banner("클릭/Space로 시작", "난이도는 점수에 따라 상승합니다\nK: 랭킹 보기 · M: 무음/해제");
+    }
+    if (gameOver) {
+      banner("게임 오버", `점수: ${score}   최고: ${bestScore()}\n클릭/Space: 재시작 · K: 랭킹`);
+    }
+    if (overlayMode === "rank") drawRankOverlay();
+  }
+
+  function loop(now) {
+    const dt = Math.min(34, now - lastTime);
+    lastTime = now;
+    update(dt);
+    draw();
+    requestAnimationFrame(loop);
+  }
+
+  reset();
+  requestAnimationFrame(loop);
+
+  canvas.addEventListener("click", () => flap());
+  function flap() {
+    if (!muted) ensureAudio();
+    if (overlayMode) { overlayMode = null; return; }
+    if (gameOver) { reset(); return; }
+    if (!started) started = true;
+    bird.vy = JUMP_VY;
+    sfxFlap();
+  }
+
+})();
+</script>
+</body>
+</html>
